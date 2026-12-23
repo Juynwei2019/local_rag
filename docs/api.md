@@ -25,7 +25,7 @@
 ### 健康狀態與文件摘要
 
 ```json
-{"status":"degraded","components":{"api":"ok","sqlite":"ok","chroma":"ok","embedding":"ok","model":"missing"},"capabilities":{"upload":true,"search":true,"chat":false}}
+{"status":"degraded","components":{"api":"ok","sqlite":"ok","chroma":"ok","embedding":"ok","model":"missing"},"capabilities":{"upload":true,"search":true,"chat":false,"direct":false}}
 ```
 
 status 為 ok 或 degraded。元件狀態為 ok、unavailable、missing 或 unknown。生成模型載入後即可使用獨立問答。空知識庫仍可使用搜尋。
@@ -37,6 +37,8 @@ status 為 ok 或 degraded。元件狀態為 ok、unavailable、missing 或 unkn
 latest_build 描述最新嘗試，active_build_id 可為 null。初次建置失敗時顯示 latest_build.error_code，例如 NO_TEXT、PARSE_FAILED、EMBED_FAILED。重建失敗仍可保留舊 active_build_id。警告為字串陣列，例如 NO_TEXT_PAGE_3。
 
 ### 查詢與問答
+
+M3 的兩個問答端點共用 ChatInput。預設 mode 為 `rag`，需要 Qwen3 和 BGE，對應 capabilities.chat。明確指定 `direct` 才會略過檢索與引用檢查，僅需 Qwen3，對應 capabilities.direct。此模式不送出 sources 事件，Answer.sources 為空。缺少所需模型時回傳 HTTP 503。串流建立後的錯誤改以 error 事件傳送。
 
 SearchInput 需要 query，ChatInput 需要 question。兩者均去除首尾空白後限制 1–1000 字，top_k 選填，範圍 1–10，預設 5。P1 新增非空 document_ids 陣列，省略時搜尋全部可用文件，有未知 ID 則拒絕整次請求。P1 ChatInput 可指定 conversation_id，省略時建立新對話並在 Answer 回傳識別碼。P0 拒絕尚未支援的欄位。
 

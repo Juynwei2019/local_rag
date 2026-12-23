@@ -13,7 +13,9 @@ async def answer(question, output):
     partial = ""
     async with (
         httpx.AsyncClient(timeout=130, trust_env=False) as client,
-        client.stream("POST", API + "/chat/stream", json={"question": question}) as res,
+        client.stream(
+            "POST", API + "/chat/stream", json={"question": question, "mode": mode}
+        ) as res,
     ):
         if res.status_code != 200:
             await res.aread()
@@ -26,9 +28,11 @@ async def answer(question, output):
                 data = json.loads(line[6:])
                 if kind == "delta":
                     partial += data["text"]
-                    output.text(partial + "▌")
+                    output.text(
+                        ("引用核對前的草稿\n" if mode == "rag" else "") + partial + "▌"
+                    )
                 elif kind == "done":
-                    return data["answer"]
+                    return data
                 elif kind == "error":
                     raise ValueError(data["error"]["message"])
     raise ValueError("連線中斷，請重試。")
@@ -57,13 +61,15 @@ state = st.session_state
 state.setdefault("turns", [])
 state.setdefault("pending", None)
 state.setdefault("retry", None)
+state.setdefault("retry_mode", None)
 busy = bool(state.pending)
 
 with st.sidebar:
     st.title("Local RAG")
     st.button("重新檢查連線", disabled=busy)
     health = None
-    page = st.radio("功能", ["本機問答", "文件庫"], disabled=busy)
+    page = st.radio("功能", ["文件問答", "文件庫", "模型測試"], disabled=busy)
+    mode = "direct" if page == "模型測試" else "rag"
     ready = False
     try:
         health = (
@@ -71,7 +77,7 @@ with st.sidebar:
             .raise_for_status()
             .json()
         )
-        ready = health["capabilities"]["chat"]
+        ready = health["capabilities"]["direct"]
         st.caption("目前模型")
         st.text(health["model"])
         if ready:
@@ -83,6 +89,9 @@ with st.sidebar:
     except (httpx.HTTPError, ValueError, KeyError):
         st.error("無法連線至後端，請啟動 FastAPI。")
         st.code("uv run uvicorn backend.app.main:app")
+    if page == "文件問答" and health and not health["capabilities"]["search"]:
+        st.warning("文件問答需要 BGE，請到文件庫查看設定。")
+        ready = False
     if st.button("清除對話", disabled=busy):
         state.turns = []
         state.retry = None
@@ -185,17 +194,16 @@ def library_page():
         if not items:
             st.info("目前沒有可搜尋的片段。")
         for item in items:
-            loc = item["location"]
-            label = {
-                "page": "頁",
-                "paragraph": "段",
-                "line": "行",
-                "table_row": "表格列",
-            }[loc["kind"]]
-            st.text(
-                f"{item['name']} · 第 {loc['start']} {label} · 相似度 {item['score']:.3f}"
-            )
-            st.text(item["text"])
+            show_source(item)
+
+
+def show_source(item):
+    loc = item["location"]
+    label = {"page": "頁", "paragraph": "段", "line": "行", "table_row": "表格列"}[
+        loc["kind"]
+    ]
+    st.text(f"{item['name']} · 第 {loc['start']} {label} · 相似度 {item['score']:.3f}")
+    st.text(item["text"])
 
 
 if page == "文件庫":
@@ -206,13 +214,24 @@ if page == "文件庫":
             st.error("文件服務連線失敗，請重新檢查。")
     st.stop()
 
-st.title("本機問答")
-st.caption("模型連線測試 · 每次提問獨立處理，尚未使用文件檢索。")
-for question, response in state.turns:
+st.title(page)
+if mode == "rag":
+    st.caption("請先在文件庫匯入文件。每次提問獨立檢索，展開引用即可核對原文。")
+else:
+    st.caption("僅測試本機模型，每次提問獨立處理，不會檢索文件。")
+for turn_mode, question, response in state.turns:
+    if turn_mode != mode:
+        continue
     st.chat_message("user").text(question)
-    st.chat_message("assistant").text(response)
+    with st.chat_message("assistant"):
+        st.text(response["answer"])
+        if response["status"] == "insufficient":
+            st.caption("請確認文件已完成索引，或補充相關資料。")
+        for source in response["sources"]:
+            with st.expander(f"引用 [{source['number']}] · 查看原文"):
+                show_source(source)
 
-if state.retry and not busy:
+if state.retry and state.retry_mode == mode and not busy:
     st.text(state.retry)
     if st.button("重新送出", disabled=not ready):
         state.pending = state.retry
@@ -226,6 +245,7 @@ if question and question.strip():
 if busy:
     question = state.pending
     state.retry = question
+    state.retry_mode = mode
     st.chat_message("user").text(question)
     st.button("停止生成", on_click=stop)
     output = st.chat_message("assistant").empty()
@@ -233,7 +253,7 @@ if busy:
     try:
         result = asyncio.run(run_chat(question, output))
         if result:
-            state.turns.append((question, result))
+            state.turns.append((mode, question, result))
             state.retry = None
     except (httpx.HTTPError, ValueError, KeyError) as exc:
         state.failure = str(exc) if type(exc) is ValueError else "回應中斷，請重試。"

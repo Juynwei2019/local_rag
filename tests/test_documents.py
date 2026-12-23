@@ -1,3 +1,4 @@
+import json
 import time
 from io import BytesIO
 
@@ -150,7 +151,8 @@ def test_reject(client):
     assert not search(client)
 
 
-def test_onnx_encoder(tmp_path, server, monkeypatch):
+def test_onnx_encoder(tmp_path, server, monkeypatch, tiny_qwen):
+    tiny_qwen("提前三日。", "[1]")
     root = tmp_path
     tokenizer = Tokenizer(models.WordLevel({"[UNK]": 0, "中文": 1}, unk_token="[UNK]"))
     tokenizer.pre_tokenizer = pre_tokenizers.Whitespace()
@@ -177,13 +179,86 @@ def test_onnx_encoder(tmp_path, server, monkeypatch):
         encoder.encode(["中文 " * 513])
     monkeypatch.setenv("LOCAL_RAG_DATA_DIR", str(root / "db"))
     monkeypatch.setenv("LOCAL_RAG_BGE_DIR", str(root))
+    with TestClient(main.app, base_url="http://localhost/api/v1/") as cold:
+        upload(cold, "手冊.md", "請假須提前三日")
+        before = cold.post("chat", json={"question": "請假期限"}).json()
     url = server(main.app)
     monkeypatch.setenv("LOCAL_RAG_API_PORT", str(httpx.URL(url).port))
     with httpx.Client(base_url=url + "/api/v1/", trust_env=False) as api:
-        upload(api, "手冊.md", "請假須提前三日")
+        result = api.post("chat", json={"question": "請假期限"}).json()
+        assert result == before
+        assert result["answer"] == "提前三日。[1]"
+        assert result["sources"][0]["text"] == "請假須提前三日"
     ui = AppTest.from_file("../frontend/app.py", default_timeout=12).run()
     ui.radio[0].set_value("文件庫").run()
     assert not ui.exception and not ui.text_input[0].disabled
     ui.text_input[0].set_value("請假")
     next(button for button in ui.button if button.label == "搜尋").click().run()
     assert not ui.exception and any("請假須提前三日" in x.value for x in ui.text)
+
+
+def test_rag_events_and_failures(setup, server, monkeypatch):
+    from backend.app import rag
+
+    class Model:
+        def __init__(self, directory):
+            self.calls = 0
+
+        def fit(self, question, sources):
+            return sources
+
+        async def stream(self, question, sources):
+            self.calls += 1
+            assert "請假" in sources[0]["text"]
+            if "罰款" in question:
+                yield rag.INSUFFICIENT
+            elif "錯誤" in question:
+                yield "回答 [99]"
+            elif "中斷" in question:
+                yield "未完成"
+                raise RuntimeError
+            else:
+                yield "提前三個工作日"
+                yield "。[1]"
+
+    monkeypatch.setattr(main, "Qwen", Model)
+    url = server(main.app)
+    monkeypatch.setenv("LOCAL_RAG_API_PORT", str(httpx.URL(url).port))
+    with httpx.Client(base_url=url + "/api/v1/", trust_env=False) as api:
+        payload = {"question": "請假期限"}
+        assert api.post("chat", json=payload).json() == rag.insufficient()
+        assert main.app.state.llm.calls == 0
+        doc = upload(api, "手冊.md", "人事規定\n請假須提前三個工作日")
+        result = api.post("chat", json=payload).json()
+        assert result["answer"] == "提前三個工作日。[1]"
+        (source,) = result["sources"]
+        assert source["document_id"] == doc["id"] and source["location"]["start"] == 2
+        lines = api.post("chat/stream", json=payload).text.splitlines()
+        assert lines[::3] == [
+            "event: sources",
+            "event: delta",
+            "event: delta",
+            "event: done",
+        ]
+        assert len(json.loads(lines[1][6:])["items"]) == 2
+        assert json.loads(lines[-2][6:]) == result
+        assert (
+            api.post("chat", json={"question": "請假罰款？"}).json()
+            == rag.insufficient()
+        )
+        bad = {"question": "請假錯誤"}
+        assert api.post("chat", json=bad).status_code == 502
+        for q, code in [
+            ("請假錯誤", "CITATION_INVALID"),
+            ("請假中斷", "MODEL_UNAVAILABLE"),
+        ]:
+            text = api.post("chat/stream", json={"question": q}).text
+            assert code in text and "event: done" not in text
+        assert api.post("chat", json={**payload, "top_k": 0}).status_code == 422
+    ui = AppTest.from_file("../frontend/app.py", default_timeout=10).run()
+    ui.chat_input[0].set_value("請假期限").run()
+    assert not ui.exception and len(ui.expander) == 1
+    assert "手冊.md" in ui.expander[0].text[0].value
+    assert "請假須提前三個工作日" in ui.expander[0].text[1].value
+    ui.chat_input[0].set_value("請假錯誤").run()
+    assert ui.error and len(ui.session_state["turns"]) == 1

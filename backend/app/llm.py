@@ -8,10 +8,16 @@ import onnxruntime as ort
 from tokenizers import Tokenizer
 from tokenizers.decoders import DecodeStream
 
+from . import rag
 
-def prompt(question):
+
+def prompt(question, sources=None):
+    system = "請使用繁體中文回答。"
+    if sources is not None:
+        system = rag.SYSTEM
+        question = rag.user_message(question, sources)
     return (
-        "<|im_start|>system\n請使用繁體中文回答。<|im_end|>\n"
+        f"<|im_start|>system\n{system}<|im_end|>\n"
         f"<|im_start|>user\n{question}<|im_end|>\n"
         "<|im_start|>assistant\n<think>\n\n</think>\n\n"
     )
@@ -71,8 +77,20 @@ class Qwen:
             ),
         }
 
-    async def stream(self, question):
-        ids = self.tokenizer.encode(prompt(question), add_special_tokens=False).ids
+    def tokens(self, question, sources):
+        return self.tokenizer.encode(
+            prompt(question, sources), add_special_tokens=False
+        ).ids
+
+    def fit(self, question, sources):
+        while sources and len(self.tokens(question, sources)) > 3200:
+            sources = sources[:-1]
+        if not sources:
+            raise ValueError("CONTEXT_LIMIT")
+        return sources
+
+    async def stream(self, question, sources=None):
+        ids = self.tokens(question, sources)
         if len(ids) > 3200:
             raise ValueError("CONTEXT_LIMIT")
         decoder = DecodeStream(skip_special_tokens=True)

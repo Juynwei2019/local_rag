@@ -8,6 +8,7 @@ import uuid
 from contextlib import aclosing, asynccontextmanager
 from contextvars import ContextVar
 from pathlib import Path
+from typing import Literal
 
 from fastapi import FastAPI, Query, Request, UploadFile
 from fastapi.exceptions import RequestValidationError
@@ -15,6 +16,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
+from . import rag
 from .embedding import BGE
 from .library import Library
 from .llm import Qwen
@@ -59,6 +61,8 @@ generation = asyncio.Lock()
 
 class Question(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
+    mode: Literal["rag", "direct"] = "rag"
+    top_k: int = Field(default=5, ge=1, le=10)
     question: str = Field(min_length=1, max_length=1000)
 
 
@@ -115,7 +119,8 @@ async def health():
         "capabilities": {
             "upload": bool(app.state.library.encoder),
             "search": bool(app.state.library.encoder),
-            "chat": installed,
+            "chat": installed and bool(app.state.library.encoder),
+            "direct": installed,
         },
     }
 
@@ -124,33 +129,72 @@ def event(name, payload):
     return f"event: {name}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
 
 
-async def generate(question):
+async def generate(body):
     parts = []
+    sources = None
+    retrieving = body.mode == "rag"
     try:
+        if retrieving:
+            items = await asyncio.to_thread(
+                app.state.library.search, body.question, body.top_k
+            )
+            if not items:
+                yield "done", rag.insufficient()
+                return
+            retrieving = False
+            sources = app.state.llm.fit(body.question, items)
+            yield "sources", {"items": sources}
         async with (
             asyncio.timeout(FIRST_TOKEN) as deadline,
-            aclosing(app.state.llm.stream(question)) as stream,
+            aclosing(app.state.llm.stream(body.question, sources)) as stream,
         ):
             async for text in stream:
                 deadline.reschedule(asyncio.get_running_loop().time() + IDLE)
                 parts.append(text)
-                yield event("delta", {"text": text})
+                yield "delta", {"text": text}
         if parts:
-            yield event(
-                "done", {"status": "answered", "answer": "".join(parts), "sources": []}
-            )
+            answer = "".join(parts)
+            if sources is None:
+                yield "done", {"status": "answered", "answer": answer, "sources": []}
+            else:
+                yield "done", rag.resolve(answer, sources)
             return
     except TimeoutError:
-        yield event("error", error("GENERATION_TIMEOUT", "生成逾時，請重試。"))
+        yield "error", error("GENERATION_TIMEOUT", "生成逾時，請重試。")
         return
     except ValueError as exc:
         if str(exc) == "CONTEXT_LIMIT":
-            yield event("error", error("CONTEXT_LIMIT", "請縮短問題。", False))
+            yield "error", error("CONTEXT_LIMIT", "請縮短問題。", False)
+            return
+        if str(exc) == "CITATION_INVALID":
+            yield (
+                "error",
+                error(
+                    "CITATION_INVALID",
+                    "引用編號無效或缺少來源，已捨棄回答。請重新提問。",
+                ),
+            )
             return
     except Exception as exc:  # noqa: BLE001 - keep native error details private
-        logging.getLogger(__name__).warning("Generation failed: %s", type(exc).__name__)
-    yield event(
-        "error", error("MODEL_UNAVAILABLE", "生成中斷，請檢查本機模型或縮短問題。")
+        logging.getLogger(__name__).warning("Chat failed: %s", type(exc).__name__)
+    if retrieving:
+        yield "error", error("INDEX_UNAVAILABLE", "文件檢索失敗，請檢查索引。")
+    else:
+        yield (
+            "error",
+            error("MODEL_UNAVAILABLE", "生成中斷，請檢查本機模型或縮短問題。"),
+        )
+
+
+async def events(body):
+    async with aclosing(generate(body)) as results:
+        async for kind, data in results:
+            yield event(kind, data)
+
+
+def busy():
+    return JSONResponse(
+        error("BUSY", "模型忙碌中，請稍後再試。"), 429, headers={"Retry-After": "2"}
     )
 
 
@@ -158,18 +202,12 @@ class ChatStream(StreamingResponse):
     async def __call__(self, scope, receive, send):
         # Keep the slot until the stream finishes, including client disconnects.
         if generation.locked():
-            busy = JSONResponse(
-                error("BUSY", "模型忙碌中，請稍後再試。"),
-                429,
-                headers={"Retry-After": "2"},
-            )
-            return await busy(scope, receive, send)
+            return await busy()(scope, receive, send)
         async with generation:
             await super().__call__(scope, receive, send)
 
 
-@app.post("/api/v1/chat/stream")
-async def chat(body: Question):
+def check_chat(body):
     if app.state.llm is None:
         return JSONResponse(
             error(
@@ -177,8 +215,35 @@ async def chat(body: Question):
             ),
             503,
         )
+    if body.mode == "rag" and not app.state.library.encoder:
+        return unavailable()
+
+
+@app.post("/api/v1/chat")
+async def chat(body: Question):
+    if issue := check_chat(body):
+        return issue
+    if generation.locked():
+        return busy()
+    async with generation, aclosing(generate(body)) as results:
+        async for kind, data in results:
+            if kind == "done":
+                return data
+            if kind == "error":
+                status = {
+                    "GENERATION_TIMEOUT": 504,
+                    "CITATION_INVALID": 502,
+                    "CONTEXT_LIMIT": 422,
+                }
+                return JSONResponse(data, status.get(data["error"]["code"], 503))
+
+
+@app.post("/api/v1/chat/stream")
+async def chat_stream(body: Question):
+    if issue := check_chat(body):
+        return issue
     return ChatStream(
-        generate(body.question),
+        events(body),
         media_type="text/event-stream",
         headers={"Cache-Control": "no-store"},
     )
