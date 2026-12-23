@@ -1,19 +1,34 @@
 # local_rag
 
-以 Python 前後端與輕量級中文模型建立本地文件問答系統。M1 提供本機模型連線檢查及單輪串流問答。文件匯入、向量檢索及引用將於 M2、M3 開發。
+以 Python 前後端與輕量級中文模型建立本地文件問答系統。M1 提供本機模型連線檢查及單輪串流問答。M2 提供文件匯入及原文搜尋。問答尚未讀取文件，M3 將加入檢索生成與來源引用。
 
 [需求分析與系統架構規劃](docs/local-rag-design.md)
 
 [詳細系統設計與驗收計畫](docs/system-design.md) · [API 契約](docs/api.md) · [SQLite 結構草案](docs/schema.sql)
 
-## 啟動 M1
+## 啟動前準備
 
-安裝 uv 和 Ollama，從專案根目錄執行以下指令。首次同步與下載模型需要網路。若 Ollama 尚未運行，先在另一個終端執行 `ollama serve`。建議啟動 Ollama 前設定 `OLLAMA_NO_CLOUD=1` 並使用本地模型。
+安裝 uv。只有本機問答需要 Ollama。從專案根目錄執行以下指令。首次同步與下載模型需要網路。若 Ollama 尚未運行，先在另一個終端執行 `ollama serve`。建議啟動 Ollama 前設定 `OLLAMA_NO_CLOUD=1` 並使用本地模型。
 
 ```bash
 uv sync --python 3.11 --frozen
+# 僅使用文件庫時可略過下一行
 ollama pull qwen3:4b
 ```
+
+### 文件庫模型
+
+準備 [BAAI/bge-small-zh-v1.5](https://huggingface.co/BAAI/bge-small-zh-v1.5) 的 ONNX 版本，將同一版本的 `model.onnx` 與 `tokenizer.json` 放入 `data/bge/`，或以 `LOCAL_RAG_BGE_DIR` 指向該目錄。模型須接受 int64 的 BERT 輸入，第一個輸出為 512 維 token 隱藏狀態或已池化的句向量。後端採 CPU 推論、CLS 池化與 L2 正規化。
+
+若只有原始模型，可在可連線至 Hugging Face 的機器以 Optimum 匯出，再將檔案複製到本機。以下是參考指令，需額外下載匯出工具與權重。
+
+```bash
+uvx --python 3.11 --from 'optimum[onnxruntime]' optimum-cli export onnx --model BAAI/bge-small-zh-v1.5 --task feature-extraction data/bge
+```
+
+後端只在啟動時載入本機模型，不會自動下載。若模型缺失或無法載入，仍可瀏覽文件清單及使用獨立問答。更換模型或 tokenizer 後，需要重新上傳文件以建立相容的索引。
+
+## 啟動服務
 
 在兩個終端分別啟動後端和前端。請保持單一後端 worker，模型一次只處理一個請求。
 
@@ -27,17 +42,30 @@ uv run --frozen streamlit run frontend/app.py
 
 開啟 http://127.0.0.1:8501 ，確認側欄模型狀態。若改用已下載的較小模型，啟動後端前將環境變數 `LOCAL_RAG_MODEL` 設為 `ollama list` 顯示的完整名稱，例如 `qwen3:1.7b`。前端預設連接本機 8000 埠，可用 `LOCAL_RAG_API_PORT` 覆蓋。
 
+## 使用文件庫
+
+在側欄選擇「文件庫」，選取文字型 PDF、DOCX、UTF-8 TXT 或 Markdown（.md），按「匯入文件」。每次限一檔，最大 20 MiB。解析上限為 60 秒、200 萬字與 5 萬個文字區塊，DOCX 解壓上限為 100 MiB。掃描文件請先自行做 OCR。
+
+當狀態為「已完成」，可在「搜尋原文」輸入問題，查看前五筆片段的原文、位置和餘弦相似度。相似度不代表答案正確率。PDF 使用實體頁碼，DOCX 段落及表格列各自從 1 編號，純文字以行號定位。
+
+相同內容只建立一份文件，失敗時可重送。預設資料目錄為 `data/`，可透過 `LOCAL_RAG_DATA_DIR` 調整，模型路徑獨立設定。原檔、SQLite 和 ChromaDB 保存於本機，未加密。請限制檔案權限並在服務停止後備份。M2 尚無刪除介面。
+
+驗收可匯入含「請假須提前三個工作日」的範例文件，搜尋「休假申請期限」，核對位置及原文。重啟後端再搜尋一次確認資料持久化。
+
 ## 測試
 
 ```bash
 uv run --frozen pytest -q tests/test_unit.py
-uv run --frozen pytest -q tests/test_integration.py
+uv run --frozen pytest -q tests/test_integration.py tests/test_documents.py
 ```
 
-整合測試啟動暫時的 HTTP 服務，使用模擬 Ollama 與 Streamlit AppTest，無須下載權重。真機驗收時，先詢問「請用繁體中文解釋向量檢索」，確認逐步顯示回答，再送出較長問題並按「停止生成」。重新提問確認模型可用。清除對話可移除當前工作階段的內容。
+文件測試使用真實 SQLite、ChromaDB、測試向量及小型 ONNX 測試模型，未評估 BGE 語意品質。整合測試啟動暫時的 HTTP 服務，使用模擬 Ollama 與 Streamlit AppTest，無須下載權重。真機驗收時，先詢問「請用繁體中文解釋向量檢索」，確認逐步顯示回答，再送出較長問題並按「停止生成」。重新提問確認模型可用。清除對話可移除當前工作階段的內容。
 
 ## 已實作的 API
 
 - GET `/api/v1/health` 回傳 API、Ollama 與模型安裝狀態。模型已安裝仍可能因記憶體不足等原因無法生成。
 - GET `/api/v1/models` 列出 Ollama 模型。
-- POST `/api/v1/chat/stream` 接收 `{"question":"你好"}`，以 SSE 回傳 delta 及 done 或 error。M1 直接詢問模型，每次只傳本次問題，來源清單為空。其餘設計文件中的 API 尚待實作。
+- POST `/api/v1/chat/stream` 接收 `{"question":"你好"}`，以 SSE 回傳 delta 及 done 或 error。M1 直接詢問模型，每次只傳本次問題，來源清單為空。
+- POST `/api/v1/documents` 以 multipart 欄位 `file` 上傳，回傳 202，重複文件回傳 200。
+- GET `/api/v1/documents` 列出文件，GET `/api/v1/documents/{id}` 查詢狀態。
+- POST `/api/v1/search` 接收 `{"query":"休假申請期限","top_k":5}`，回傳原文、來源及分數。

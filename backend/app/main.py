@@ -1,22 +1,49 @@
-"""Single-worker local model diagnostics. Document retrieval arrives in M2/M3."""
+"""Single-worker local chat and document search."""
 
 import asyncio
 import json
 import os
 import uuid
+from contextlib import asynccontextmanager
 from contextvars import ContextVar
+from pathlib import Path
 
 import httpx
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, Query, Request, UploadFile
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
+from .embedding import BGE
+from .library import Library
+
 MODEL = os.getenv("LOCAL_RAG_MODEL", "qwen3:4b")
 OLLAMA = "http://127.0.0.1:11434"
 FIRST_TOKEN, IDLE = 120, 60
-app = FastAPI(title="Local RAG", version="0.1.0")
+
+
+@asynccontextmanager
+async def lifespan(app):
+    directory = Path(os.getenv("LOCAL_RAG_BGE_DIR", "data/bge"))
+    try:
+        encoder = BGE(directory)
+        app.state.embedding = "ok"
+    except FileNotFoundError:
+        encoder = None
+        app.state.embedding = "missing"
+    except Exception:  # noqa: BLE001 - isolate native model and index errors from chat
+        encoder = None
+        app.state.embedding = "unavailable"
+    library = Library(Path(os.getenv("LOCAL_RAG_DATA_DIR", "data")), encoder)
+    app.state.library = library
+    try:
+        yield
+    finally:
+        library.close()
+
+
+app = FastAPI(title="Local RAG", version="0.2.0", lifespan=lifespan)
 app.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost"])
 generation = asyncio.Lock()
 
@@ -54,9 +81,7 @@ async def local_request(request: Request, call_next):
 
 @app.exception_handler(RequestValidationError)
 async def invalid(request, exc):
-    return JSONResponse(
-        error("INVALID_INPUT", "請輸入 1 至 1000 字的問題。", False), 422
-    )
+    return JSONResponse(error("INVALID_INPUT", "請檢查輸入欄位及長度。", False), 422)
 
 
 def cloud_model():
@@ -89,14 +114,21 @@ async def health():
     items = await models()
     installed = not cloud_model() and any(m["name"] == MODEL for m in items or [])
     return {
-        "status": "ok" if installed else "degraded",
+        "status": "ok" if installed and app.state.library.encoder else "degraded",
         "model": MODEL,
         "components": {
             "api": "ok",
+            "embedding": app.state.embedding,
+            "sqlite": "ok",
+            "chroma": "ok",
             "ollama": "ok" if items is not None else "unavailable",
             "model": "unknown" if items is None else ("ok" if installed else "missing"),
         },
-        "capabilities": {"upload": False, "search": False, "chat": installed},
+        "capabilities": {
+            "upload": bool(app.state.library.encoder),
+            "search": bool(app.state.library.encoder),
+            "chat": installed,
+        },
     }
 
 
@@ -181,3 +213,63 @@ async def chat(body: Question):
         media_type="text/event-stream",
         headers={"Cache-Control": "no-store"},
     )
+
+
+class Search(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
+    query: str = Field(min_length=1, max_length=1000)
+    top_k: int = Field(default=5, ge=1, le=10)
+
+
+def unavailable():
+    return JSONResponse(
+        error("INDEX_UNAVAILABLE", "請確認 BGE 模型與本機索引可用。"), 503
+    )
+
+
+@app.get("/api/v1/documents")
+def documents(limit: int = Query(20, ge=1, le=100), offset: int = Query(0, ge=0)):
+    return app.state.library.documents(limit=limit, offset=offset)
+
+
+@app.get("/api/v1/documents/{did}")
+def document(did: str):
+    items = app.state.library.documents(did)["items"]
+    if not items:
+        return JSONResponse(error("NOT_FOUND", "找不到文件。", False), 404)
+    return items[0]
+
+
+@app.post("/api/v1/documents")
+def upload(file: UploadFile):
+    name = Path((file.filename or "").replace(chr(92), "/")).name
+    if Path(name).suffix.lower() not in {".txt", ".md", ".pdf", ".docx"}:
+        return JSONResponse(
+            error("UNSUPPORTED_TYPE", "僅接受 PDF、DOCX、TXT 或 Markdown。", False), 415
+        )
+    limit = 20 * 1024**2
+    data = file.file.read(limit + 1)
+    if not data:
+        return JSONResponse(error("INVALID_INPUT", "檔案不可為空。", False), 422)
+    if len(data) > limit:
+        return JSONResponse(
+            error("FILE_TOO_LARGE", "檔案不得超過 20 MiB。", False), 413
+        )
+    library = app.state.library
+    if not library.encoder:
+        return unavailable()
+    did, created = library.submit(name, data)
+    return JSONResponse(document(did), 202 if created else 200)
+
+
+@app.post("/api/v1/search")
+def search(body: Search):
+    library = app.state.library
+    if not library.encoder:
+        return unavailable()
+    try:
+        return {"items": library.search(body.query, body.top_k)}
+    except ValueError:
+        return JSONResponse(error("CONTEXT_LIMIT", "請縮短搜尋文字。", False), 422)
+    except Exception:  # noqa: BLE001 - isolate native model and index errors from chat
+        return unavailable()

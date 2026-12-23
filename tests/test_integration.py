@@ -1,12 +1,9 @@
 import asyncio
 import json
-import socket
-import threading
 import time
 
 import httpx
 import pytest
-import uvicorn
 from fastapi import FastAPI
 from fastapi.responses import StreamingResponse
 from streamlit.testing.v1 import AppTest
@@ -15,34 +12,9 @@ from backend.app import main
 
 
 @pytest.fixture
-def server():
-    servers = []
-
-    def start(app):
-        sock = socket.socket()
-        sock.bind(("127.0.0.1", 0))
-        port = sock.getsockname()[1]
-        runner = uvicorn.Server(uvicorn.Config(app, log_level="error"))
-        thread = threading.Thread(
-            target=runner.run, kwargs={"sockets": [sock]}, daemon=True
-        )
-        thread.start()
-        servers.append((runner, thread))
-        for _ in range(200):
-            if runner.started:
-                return f"http://127.0.0.1:{port}"
-            time.sleep(0.01)
-        pytest.fail("startup timed out")
-
-    yield start
-    for runner, thread in reversed(servers):
-        runner.should_exit = True
-        thread.join(timeout=3)
-        assert not thread.is_alive()
-
-
-@pytest.fixture
-def api(server, monkeypatch):
+def api(server, monkeypatch, tmp_path):
+    monkeypatch.setenv("LOCAL_RAG_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("LOCAL_RAG_BGE_DIR", str(tmp_path))
     mock = FastAPI()
     monkeypatch.setattr(main, "MODEL", "qwen3:4b")
 
@@ -144,3 +116,14 @@ def test_frontend_offline(monkeypatch):
 def test_reject_cloud(api, monkeypatch):
     monkeypatch.setattr(main, "MODEL", "qwen3:4b-cloud")
     assert api.post("chat/stream", json={"question": "測試"}).status_code == 503
+
+
+def test_library_without_model(api, monkeypatch):
+    assert api.get("health").json()["components"]["embedding"] == "missing"
+    assert api.get("documents").json()["items"] == []
+    assert api.post("search", json={"query": "查詢"}).status_code == 503
+    assert api.post("documents", files={"file": ("note.md", "內容")}).status_code == 503
+    monkeypatch.setenv("LOCAL_RAG_API_PORT", str(api.base_url.port))
+    ui = AppTest.from_file("../frontend/app.py", default_timeout=8).run()
+    ui.radio[0].set_value("文件庫").run()
+    assert not ui.exception and any("BGE" in w.value for w in ui.warning)
