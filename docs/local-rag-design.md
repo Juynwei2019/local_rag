@@ -12,7 +12,7 @@
 | --- | --- | --- |
 | 知識庫問答 | 新增對話、串流回答、顯示來源及原文 | 多輪追問、歷史對話、指定文件範圍 |
 | 文件管理 | 上傳文字型 PDF、DOCX、TXT、Markdown，顯示解析與索引狀態 | 批次上傳、重複偵測、預覽、刪除與重建索引 |
-| 系統設定 | 檢查模型連線、顯示目前模型 | 切換模型、調整溫度、檢索筆數、切割參數及提示詞 |
+| 系統設定 | 檢查模型載入狀態、顯示目前模型 | 切換模型、調整溫度、檢索筆數、切割參數及提示詞 |
 
 若 PDF 只有掃描影像，應提示需要 OCR，避免將空文件標示為已完成索引。若要開放區域網路多人使用，需先設計身分驗證、文件權限及對話隔離。
 
@@ -32,7 +32,7 @@ flowchart TD
     Search --> Rank["排序與選取片段"]
     Keywords -.-> Rank
     Rank --> Prompt["組合問題與參考資料"]
-    Prompt --> Model["Ollama / Qwen3"]
+    Prompt --> Model["Python / Qwen3 ONNX"]
     Model -->|串流| API
     API <--> Meta[(SQLite)]
 ```
@@ -44,7 +44,7 @@ flowchart TD
 | 開發工具 | Python 3.11、uv 與 uv.lock，讓前後端共用可重現的依賴版本 |
 | 前端 | Streamlit（8501），快速建立 Python 文件上傳與對話介面 |
 | 後端 | FastAPI（8000），集中管理資料、檢索與推論，前端只呼叫 API |
-| 推論 | Ollama（11434），讓模型可獨立更換，首選 Qwen3-4B |
+| 推論 | FastAPI 內使用 Python 與 ONNX Runtime 載入本機 Qwen3 Q4 |
 | 文字向量 | BAAI/bge-small-zh-v1.5，輸出 512 維向量，可在 CPU 執行 |
 | 儲存 | 內嵌 ChromaDB 儲存片段與向量，SQLite 管理文件狀態、對話與引用 |
 | 文件解析 | PyMuPDF 處理 PDF，python-docx 處理 DOCX，純文字保留段落 |
@@ -65,9 +65,9 @@ flowchart TD
 
 ```yaml
 llm:
-  provider: ollama
-  model: qwen3:4b
-  temperature: 0.1
+  provider: onnxruntime
+  model_dir: data/qwen3
+  decoding: greedy
   context_length: 4096
   think: false
 embedding:

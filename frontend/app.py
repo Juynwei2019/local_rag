@@ -75,13 +75,11 @@ with st.sidebar:
         st.caption("目前模型")
         st.text(health["model"])
         if ready:
-            st.success("本機模型已安裝")
-        elif health["components"]["ollama"] != "ok":
-            st.warning("Ollama 未連線，請啟動服務。")
-            st.code("ollama serve")
+            st.success("本機模型已載入")
+        elif health["components"]["model"] == "missing":
+            st.warning("缺少 Qwen3 檔案，請依 README 準備模型後重啟後端。")
         else:
-            st.warning("請先下載模型，再重新檢查連線。")
-            st.code("ollama pull " + health["model"])
+            st.warning("模型載入失敗，請檢查 ONNX 格式、分詞器與可用記憶體。")
     except (httpx.HTTPError, ValueError, KeyError):
         st.error("無法連線至後端，請啟動 FastAPI。")
         st.code("uv run uvicorn backend.app.main:app")

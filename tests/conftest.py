@@ -31,3 +31,9 @@ def server():
         runner.should_exit = True
         thread.join(timeout=3)
         assert not thread.is_alive()
+
+
+@pytest.fixture(autouse=True)
+def isolate_models(monkeypatch, tmp_path):
+    monkeypatch.setenv("LOCAL_RAG_LLM_DIR", str(tmp_path / "missing-llm"))
+    monkeypatch.setenv("LOCAL_RAG_BGE_DIR", str(tmp_path / "missing-bge"))

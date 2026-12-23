@@ -8,13 +8,33 @@
 
 ## 啟動前準備
 
-安裝 uv。只有本機問答需要 Ollama。從專案根目錄執行以下指令。首次同步與下載模型需要網路。若 Ollama 尚未運行，先在另一個終端執行 `ollama serve`。建議啟動 Ollama 前設定 `OLLAMA_NO_CLOUD=1` 並使用本地模型。
+安裝 uv，在專案根目錄執行以下指令。前後端均為 Python。FastAPI 在同一程序內透過 ONNX Runtime 的 Python API 使用 CPU 推論，不需要另外啟動模型服務。ONNX Runtime、NumPy 和分詞器包含原生程式庫。
 
 ```bash
 uv sync --python 3.11 --frozen
-# 僅使用文件庫時可略過下一行
-ollama pull qwen3:4b
 ```
+
+### 本機問答模型
+
+準備 Qwen3 的 ONNX Q4 模型。以下以小型 0.6B 為例，首次下載需要網路，也可在其他機器下載後離線複製。若使用其他權重，請選擇相同介面的標準 Qwen3 聊天模型。
+
+```bash
+uv run hf download onnx-community/Qwen3-0.6B-ONNX --include "config.json" --include "tokenizer.json" --include "onnx/model_q4.onnx*" --local-dir data/qwen3
+```
+
+預設目錄如下，若權重另有外部資料檔，須保持模型提供者的相對路徑。
+
+```text
+data/qwen3/
+├── config.json
+├── tokenizer.json
+└── onnx/
+    └── model_q4.onnx
+```
+
+舊設定 `LOCAL_RAG_MODEL` 已停用。請以 `LOCAL_RAG_LLM_DIR` 指向含 config.json 的目錄，重啟 FastAPI 即可切換。模型須提供 input_ids、attention_mask、position_ids 和各層 past_key_values，輸出 logits 與 present 快取。不能直接載入 GGUF 或 safetensors。
+
+每次只使用本次問題，採非思考模式及貪婪解碼。含模板的輸入上限為 3200 token，最多生成 768 token。模型未就緒時僅停止問答，文件庫可獨立運作。只使用文件庫可略過此步驟。
 
 ### 文件庫模型
 
@@ -40,7 +60,7 @@ uv run --frozen uvicorn backend.app.main:app --host 127.0.0.1 --port 8000
 uv run --frozen streamlit run frontend/app.py
 ```
 
-開啟 http://127.0.0.1:8501 ，確認側欄模型狀態。若改用已下載的較小模型，啟動後端前將環境變數 `LOCAL_RAG_MODEL` 設為 `ollama list` 顯示的完整名稱，例如 `qwen3:1.7b`。前端預設連接本機 8000 埠，可用 `LOCAL_RAG_API_PORT` 覆蓋。
+開啟 http://127.0.0.1:8501 ，確認側欄模型狀態。前端預設連接本機 8000 埠，可用 `LOCAL_RAG_API_PORT` 覆蓋。
 
 ## 使用文件庫
 
@@ -56,15 +76,15 @@ uv run --frozen streamlit run frontend/app.py
 
 ```bash
 uv run --frozen pytest -q tests/test_unit.py
-uv run --frozen pytest -q tests/test_integration.py tests/test_documents.py
+uv run --frozen pytest -q tests/test_integration.py tests/test_documents.py tests/test_llm.py
 ```
 
-文件測試使用真實 SQLite、ChromaDB、測試向量及小型 ONNX 測試模型，未評估 BGE 語意品質。整合測試啟動暫時的 HTTP 服務，使用模擬 Ollama 與 Streamlit AppTest，無須下載權重。真機驗收時，先詢問「請用繁體中文解釋向量檢索」，確認逐步顯示回答，再送出較長問題並按「停止生成」。重新提問確認模型可用。清除對話可移除當前工作階段的內容。
+文件測試使用真實 SQLite、ChromaDB、測試向量及小型 ONNX 測試模型，未評估 BGE 語意品質。整合測試啟動暫時的 HTTP 服務，使用本機 ONNX 測試模型、可控制的串流及 Streamlit AppTest，無須下載權重。真機驗收時，先詢問「請用繁體中文解釋向量檢索」，確認逐步顯示回答，再送出較長問題並按「停止生成」。重新提問確認模型可用。清除對話可移除當前工作階段的內容。
 
 ## 已實作的 API
 
-- GET `/api/v1/health` 回傳 API、Ollama 與模型安裝狀態。模型已安裝仍可能因記憶體不足等原因無法生成。
-- GET `/api/v1/models` 列出 Ollama 模型。
+- GET `/api/v1/health` 回傳 API、生成模型及向量模型狀態。模型已安裝仍可能因記憶體不足等原因無法生成。
+- GET `/api/v1/models` 列出後端已載入的生成模型目錄名與權重大小，未載入時為空清單。
 - POST `/api/v1/chat/stream` 接收 `{"question":"你好"}`，以 SSE 回傳 delta 及 done 或 error。M1 直接詢問模型，每次只傳本次問題，來源清單為空。
 - POST `/api/v1/documents` 以 multipart 欄位 `file` 上傳，回傳 202，重複文件回傳 200。
 - GET `/api/v1/documents` 列出文件，GET `/api/v1/documents/{id}` 查詢狀態。

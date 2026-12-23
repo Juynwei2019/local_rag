@@ -9,7 +9,7 @@
 | 方法與路徑 | 輸入 | 成功結果 |
 | --- | --- | --- |
 | GET /health | 無 | 200，回報狀態與能力，部分依賴故障仍可查 |
-| GET /models | 無 | 200，items 每筆含 name、digest、size_bytes |
+| GET /models | 無 | 200，items 含已載入模型的 name、size_bytes，未載入時為空陣列 |
 | POST /documents | multipart/form-data，單一 file | 202，文件摘要。相同內容已有可用或處理中版本回 200 |
 | GET /documents | 分頁 | 200，文件摘要清單 |
 | GET /documents/{id} | 文件 ID | 200，單筆摘要，供輪詢 |
@@ -25,10 +25,10 @@
 ### 健康狀態與文件摘要
 
 ```json
-{"status":"degraded","components":{"api":"ok","sqlite":"ok","chroma":"ok","embedding":"ok","ollama":"unavailable","model":"unknown"},"capabilities":{"upload":true,"search":true,"chat":false}}
+{"status":"degraded","components":{"api":"ok","sqlite":"ok","chroma":"ok","embedding":"ok","model":"missing"},"capabilities":{"upload":true,"search":true,"chat":false}}
 ```
 
-status 為 ok 或 degraded。元件狀態為 ok、unavailable、missing 或 unknown。模型存在且依賴均可用才允許生成。空知識庫仍可使用搜尋。
+status 為 ok 或 degraded。元件狀態為 ok、unavailable、missing 或 unknown。生成模型載入後即可使用獨立問答。空知識庫仍可使用搜尋。
 
 ```json
 {"id":"d1","name":"員工手冊.pdf","bytes":20480,"created_at":"2026-01-01T00:00:00Z","deleting":false,"active_build_id":"b1","latest_build":{"id":"b1","state":"ready","error_code":null,"warnings":[]}}
@@ -69,7 +69,7 @@ data: {"status":"insufficient","answer":"目前知識庫中沒有足夠的相關
 ## 錯誤與復原
 
 ```json
-{"error":{"code":"MODEL_UNAVAILABLE","message":"請確認 Ollama 已啟動並安裝指定模型。","retryable":true,"request_id":"r1"}}
+{"error":{"code":"MODEL_UNAVAILABLE","message":"請確認本機 Qwen3 模型檔案並重新啟動後端。","retryable":true,"request_id":"r1"}}
 ```
 
 | HTTP | 代碼 | 前端處理 |

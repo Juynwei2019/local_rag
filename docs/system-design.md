@@ -10,7 +10,7 @@
 | --- | --- |
 | Python 3.11、uv、Streamlit 與 FastAPI 分開執行 | 前端只依賴 HTTP，可單獨測試檢索。需處理頁面重跑與網路中斷 |
 | 單一 FastAPI worker、內嵌 ChromaDB、SQLite | 降低常駐資源和部署負擔。限制為單機，禁止多程序同時寫入索引 |
-| Ollama 執行 Qwen3-4B Q4，BGE 中文小模型在 CPU 執行 | 先以 16 GB RAM 為測試基準，8 GB 可另測 1.7B。變更生成模型無須重建文件向量 |
+| Python 執行 Qwen3 ONNX Q4，BGE 中文小模型在 CPU 執行 | 先以 16 GB RAM 為測試基準，8 GB 可另測 1.7B。變更生成模型無須重建文件向量 |
 | 先建立純向量基準 | P1 再評估 BM25、對話歷史、指定文件、刪除和重建。P2 評估 OCR、重排序、容器化 |
 
 待確認的變數包括目標作業系統、可用記憶體與 GPU、文件規模、Excel 和掃描件比重。多人部署需另行設計帳號、授權與資料隔離。
@@ -31,7 +31,7 @@ flowchart LR
   R --> D[(SQLite)]
   I --> D
   R --> G[提示詞與生成]
-  G --> O[Ollama 11434]
+  G --> O[程序內 Qwen3 ONNX]
 ```
 
 | 模組 | 輸入與輸出 | 職責 |
@@ -42,7 +42,7 @@ flowchart LR
 | parsers、splitter | 原檔 → 帶位置的片段 | 解析器依檔案類型替換，可獨立做固定輸出測試 |
 | embedding、index | 文字批次 → 向量與片段 ID | 共用單一模型，序列化推論，優先處理查詢 |
 | retrieval、rag | 問題 → 證據 → 回答事件 | 範圍過濾、排名、上下文預算、驗證來源 |
-| llm | 訊息 → 文字流 | 封裝 Ollama 串流、逾時和取消 |
+| llm | 訊息 → 文字流 | 封裝本機模型 串流、逾時和取消 |
 | repositories | 領域物件 ↔ 持久資料 | 交易、版本切換及啟動時一致性檢查 |
 
 ## 3. 文件匯入與復原
@@ -83,7 +83,7 @@ sequenceDiagram
   participant UI as Streamlit
   participant API as FastAPI
   participant R as 檢索服務
-  participant L as Ollama
+  participant L as Qwen3
   UI->>API: POST /api/v1/chat/stream
   API->>R: 問題與允許的文件
   R-->>API: 已排序的原文片段
@@ -102,7 +102,7 @@ sequenceDiagram
 
 - **召回**。以 BAAI/bge-small-zh-v1.5 產生 512 維單位向量。問題依模型建議加查詢前綴，文件不加。先過濾版本和文件，再以 cosine 距離由小到大取候選，分數為 1 減距離。去除重複內容後預設取五段。分數並非正確機率。
 - **判斷證據**。無候選直接回報不足。有候選時仍要求模型判斷是否明載答案。以標註問題校準最低相似度，未校準前不使用任意固定門檻。矛盾資料應分列來源並說明差異。
-- **上下文**。Ollama 設 num_ctx 4096、num_predict 768、temperature 0.1、think=false。保留 128 token 緩衝，使用對應 Qwen tokenizer 計入聊天模板，輸入上限 3200 token。超出時先移除舊對話再移除低排名段落，僅傳入能容納的完整證據。無法容納任何證據時提示縮短問題。
+- **上下文**。Python 推論採用 4096 token 預算、最多輸出 768 token、貪婪解碼與非思考模式。保留 128 token 緩衝，使用對應 Qwen tokenizer 計入聊天模板，輸入上限 3200 token。超出時先移除舊對話再移除低排名段落，僅傳入能容納的完整證據。無法容納任何證據時提示縮短問題。
 - **引用**。依最終入選順序指定 [1]、[2] 等編號。只允許後端查表取得檔名及位置。若編號越界或實質回答沒有引用，捨棄暫定回答，回報 CITATION_INVALID。編號有效僅保證可追溯，仍須以人工抽查確認原文支持論述。
 - **混合檢索（P1）**。以相同文件範圍執行 jieba + BM25 與向量檢索，各取前 20 名。依 chunk_id 合併，RRF 分數為各榜 1/(60+名次) 之和，名次從 1 起算，未出現貢獻為零。比較繁簡體、縮寫與產品型號案例後再決定是否預設啟用。
 
@@ -116,24 +116,23 @@ sequenceDiagram
 | --- | --- | --- |
 | 文件管理 | 上方選檔與上傳，下方依名稱、大小、狀態及警告列出文件 | 每兩秒輪詢未完成文件，完成即停止。解析失敗顯示原因及重試方式，掃描檔建議先做 OCR |
 | 知識庫問答 | 側欄切換頁面與新增對話，主區由上至下顯示問答，下方固定輸入。引用按鈕展開原文、檔名與位置 | 無文件引導上傳。生成時停用送出並提供停止鍵。斷線或驗證失敗清除暫定文字，保留原問題供手動重送 |
-| 系統狀態 | 分列 API、BGE、ChromaDB、Ollama 與模型名稱，提供重新檢查 | API 離線顯示啟動方式。Ollama 離線仍可匯入與搜尋，BGE 缺失則只可瀏覽清單 |
+| 系統狀態 | 分列 API、BGE、ChromaDB 與生成模型狀態，提供重新檢查 | API 離線顯示啟動方式。生成模型未載入仍可匯入與搜尋，BGE 缺失則只可瀏覽清單 |
 
 P0 對話存在 Streamlit session_state，每次提問獨立檢索，畫面註明不會自動帶入前文。以請求識別碼防止頁面重跑造成重複送出。收到 done 才替換暫定文字、顯示已引用來源。按停止時關閉 HTTP 流並取消上游生成。狀態同時使用文字與圖示，支援鍵盤操作。P1 才將完成的問答與引用同交易寫入 SQLite。
 
 ## 6. 部署、安全與維護
 
-以下為未來實作應支援的指令，現階段尚無可啟動的程式。首次連網準備 Python 3.11、uv、Ollama、鎖定依賴、BGE 權重與 Qwen tokenizer，記錄模型版本與授權，確認 PyMuPDF 授權符合散布方式。
+模型準備方式見 [README](../README.md)。首次連網準備 Python 3.11、uv、Qwen3 ONNX、鎖定依賴、BGE 權重與 Qwen tokenizer，記錄模型版本與授權，確認 PyMuPDF 授權符合散布方式。
 
 ```bash
 uv sync --frozen
-ollama pull qwen3:4b
-# 確認本機 Ollama 服務已啟動，以下兩行分別在專案根目錄的不同終端執行
+# 準備好本機模型後，以下兩行分別在專案根目錄的不同終端執行
 uv run --offline uvicorn backend.app.main:app --host 127.0.0.1 --port 8000 --workers 1
 uv run --offline streamlit run frontend/app.py --server.address 127.0.0.1 --server.port 8501
 ```
 
 - 設定由程式預設值、configs/config.yaml、LOCAL_RAG_ 前綴環境變數依序覆蓋。啟動時檢查重疊量小於片段長度、模型存在及資料路徑可寫。缺少模型不得默默改用雲端。
-- 所有服務只綁定回環位址。關閉 Streamlit 使用統計與 Ollama 雲端功能，模型載入採本機檔案模式。保留 Streamlit XSRF 防護，後端拒絕不受信任的瀏覽器 Origin 和 Host。主機上的其他程序仍可能讀取 API，不適合共用帳號。
+- 所有服務只綁定回環位址。關閉 Streamlit 使用統計，模型載入採本機檔案模式。保留 Streamlit XSRF 防護，後端拒絕不受信任的瀏覽器 Origin 和 Host。主機上的其他程序仍可能讀取 API，不適合共用帳號。
 - 不執行文件指令、外部連結或模型產生的程式碼。回答與片段以純文字或限制過的格式呈現，禁止遠端圖片載入。解析設時間與記憶體上限，失敗時終止解析子程序。
 - data/、模型快取、日誌與本機設定排除於 Git。資料目錄限制擁有者讀寫，敏感文件建議使用磁碟加密。日誌只記請求 ID、階段、耗時、數量及錯誤代碼，避免記錄原文、問題及路徑。
 - 備份前停止寫入並完成 WAL checkpoint，將 SQLite、原檔和設定版本一起備份。還原至空目錄後執行 integrity_check、foreign_key_check，依 profile 重建向量，抽查已知問答。升級前先備份，遷移失敗時一併還原資料與程式版本。
@@ -142,7 +141,7 @@ uv run --offline streamlit run frontend/app.py --server.address 127.0.0.1 --serv
 
 | 編號 | 階段 | 操作 | 通過條件 |
 | --- | --- | --- | --- |
-| T01 | P0 基礎 | 分別停止 API、Ollama，移除測試用模型路徑 | 畫面能區分三種情況，無隱性下載 |
+| T01 | P0 基礎 | 分別停止 API、移除生成模型或向量模型路徑 | 畫面能區分三種情況，無隱性下載 |
 | T02 | P0 推論 | 正常串流、使用者停止、模擬逾時 | 完成事件唯一，中斷無完整紀錄，下一次可送出 |
 | T03 | P0 匯入 | 四種格式各一份，含長句、跨頁、表格與 UTF-8 | 片段不超限，任一引用可定位到正確原文 |
 | T04 | P0 負例 | 空檔、過大、偽裝副檔名、掃描 PDF、重送同檔 | 明確報錯或去重，無空索引進入 ready |

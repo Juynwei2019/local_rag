@@ -4,8 +4,6 @@ import time
 
 import httpx
 import pytest
-from fastapi import FastAPI
-from fastapi.responses import StreamingResponse
 from streamlit.testing.v1 import AppTest
 
 from backend.app import main
@@ -15,30 +13,22 @@ from backend.app import main
 def api(server, monkeypatch, tmp_path):
     monkeypatch.setenv("LOCAL_RAG_DATA_DIR", str(tmp_path))
     monkeypatch.setenv("LOCAL_RAG_BGE_DIR", str(tmp_path))
-    mock = FastAPI()
-    monkeypatch.setattr(main, "MODEL", "qwen3:4b")
 
-    @mock.get("/api/tags")
-    def tags():
-        return {"models": [{"name": "qwen3:4b", "size": 10, "digest": "local"}]}
+    class Model:
+        def __init__(self, directory):
+            self.info = {"name": directory.name, "size_bytes": 10}
 
-    @mock.post("/api/chat")
-    async def chat(body: dict):
-        assert body["model"] == "qwen3:4b" and body["think"] is False
-        question = body["messages"][-1]["content"]
-
-        async def chunks():
+        async def stream(self, question):
             if question == "逾時":
                 await asyncio.sleep(2)
-            yield '{"message":{"content":"你"},"done":false}\n'
+            yield "你"
             if question == "停止":
                 await asyncio.sleep(5)
-            if question != "中斷":
-                yield '{"message":{"content":"好"},"done":true}\n'
+            if question == "中斷":
+                raise RuntimeError
+            yield "好"
 
-        return StreamingResponse(chunks())
-
-    monkeypatch.setattr(main, "OLLAMA", server(mock))
+    monkeypatch.setattr(main, "Qwen", Model)
     with httpx.Client(
         base_url=server(main.app) + "/api/v1/", trust_env=False
     ) as client:
@@ -48,11 +38,7 @@ def api(server, monkeypatch, tmp_path):
 def test_health(api, monkeypatch):
     assert api.get("health").json()["capabilities"]["chat"]
     assert api.get("models").json()["items"][0]["size_bytes"] == 10
-    monkeypatch.setattr(main, "MODEL", "missing")
-    assert api.get("health").json()["components"]["model"] == "missing"
-    monkeypatch.setattr(main, "OLLAMA", "http://127.0.0.1:0")
-    assert api.get("health").json()["components"]["ollama"] == "unavailable"
-    assert api.get("models").status_code == 503
+    assert api.get("health").json()["components"]["model"] == "ok"
 
 
 def test_validation(api):
@@ -113,9 +99,17 @@ def test_frontend_offline(monkeypatch):
     assert ui.chat_input[0].disabled and "FastAPI" in ui.error[0].value
 
 
-def test_reject_cloud(api, monkeypatch):
-    monkeypatch.setattr(main, "MODEL", "qwen3:4b-cloud")
-    assert api.post("chat/stream", json={"question": "測試"}).status_code == 503
+@pytest.mark.parametrize("status", ["missing", "unavailable"])
+def test_no_model(server, monkeypatch, tmp_path, status):
+    monkeypatch.setenv("LOCAL_RAG_LLM_DIR", str(tmp_path))
+    monkeypatch.setenv("LOCAL_RAG_DATA_DIR", str(tmp_path))
+    if status == "unavailable":
+        (tmp_path / "config.json").write_text("{}")
+    with httpx.Client(base_url=server(main.app) + "/api/v1/", trust_env=False) as api:
+        assert api.get("models").json() == {"items": []}
+        assert api.get("health").json()["components"]["model"] == status
+        assert api.post("chat/stream", json={"question": "測試"}).status_code == 503
+        assert api.get("documents").status_code == 200
 
 
 def test_library_without_model(api, monkeypatch):
