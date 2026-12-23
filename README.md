@@ -6,47 +6,45 @@
 
 [詳細系統設計與驗收計畫](docs/system-design.md) · [API 契約](docs/api.md) · [SQLite 結構草案](docs/schema.sql)
 
-## 啟動前準備
+## Windows 安裝與下載模型（PowerShell）
 
-安裝 uv，在專案根目錄執行以下指令。前後端均為 Python。FastAPI 在同一程序內透過 ONNX Runtime 的 Python API 使用 CPU 推論，不需要另外啟動模型服務。ONNX Runtime、NumPy 和分詞器包含原生程式庫。
+先安裝 Git 和 [uv](https://docs.astral.sh/uv/)。已下載專案者直接從專案根目錄執行同步與下載即可。
 
-```bash
+```powershell
+git clone -b dev https://github.com/Juynwei2019/local_rag.git
+cd local_rag
 uv sync --python 3.11 --frozen
+.\.venv\Scripts\python.exe download_models.py
 ```
 
-### 本機問答模型
+uv 會建立專案專用的 `.venv`。若已啟用該環境，下載指令可簡寫為 `python download_models.py`。其他平台可用 `uv run --frozen python download_models.py`。
 
-準備 Qwen3 的 ONNX Q4 模型。以下以小型 0.6B 為例，首次下載需要網路，也可在其他機器下載後離線複製。若使用其他權重，請選擇相同介面的標準 Qwen3 聊天模型。
+首次執行需連線到 Hugging Face。程式使用 Hub 的下載進度顯示，下載後透過後端載入模型。兩個模型均成功才回傳 0。FastAPI 直接用 ONNX Runtime 在 CPU 執行推論，無需其他模型服務。
 
-```bash
-uv run hf download onnx-community/Qwen3-0.6B-ONNX --include "config.json" --include "tokenizer.json" --include "onnx/model_q4.onnx*" --local-dir data/qwen3
+| 預設來源 | 目錄 | 用途 |
+| --- | --- | --- |
+| [Qwen3-0.6B ONNX Q4](https://huggingface.co/onnx-community/Qwen3-0.6B-ONNX) | `data/qwen3` | 生成回答 |
+| [BGE-small-zh-v1.5 ONNX](https://huggingface.co/Xenova/bge-small-zh-v1.5) | `data/bge` | 中文檢索，直接使用已轉換的權重 |
+
+### 選擇模型（選用）
+
+```powershell
+# 僅下載向量模型
+uv run --frozen python download_models.py --only bge
+
+# 僅下載較大的生成模型，並在同一個後端終端指定位置
+uv run --frozen python download_models.py --only qwen --size 1.7B
+$env:LOCAL_RAG_LLM_DIR = "data/qwen3-1.7B"
 ```
 
-預設目錄如下，若權重另有外部資料檔，須保持模型提供者的相對路徑。
+可選 0.6B、1.7B、4B。4B 預設放在 `data/qwen3-4B`。若已設定 `LOCAL_RAG_LLM_DIR` 或 `LOCAL_RAG_BGE_DIR`，下載程式及後端都會優先使用該路徑。切換規格前請先指定新的空目錄或清除舊環境變數。切換 BGE 後需重新匯入文件。
 
-```text
-data/qwen3/
-├── config.json
-├── tokenizer.json
-└── onnx/
-    └── model_q4.onnx
-```
+### 重試及離線安裝
 
-舊設定 `LOCAL_RAG_MODEL` 已停用。請以 `LOCAL_RAG_LLM_DIR` 指向含 config.json 的目錄，重啟 FastAPI 即可切換。模型須提供 input_ids、attention_mask、position_ids 和各層 past_key_values，輸出 logits 與 present 快取。不能直接載入 GGUF 或 safetensors。
-
-每次獨立處理問題與當次檢索結果，採非思考模式及貪婪解碼。含模板的輸入上限為 3200 token，最多生成 768 token。模型未就緒時僅停止問答，文件庫可獨立運作。只使用文件庫可略過此步驟。
-
-### 文件庫模型
-
-準備 [BAAI/bge-small-zh-v1.5](https://huggingface.co/BAAI/bge-small-zh-v1.5) 的 ONNX 版本，將同一版本的 `model.onnx` 與 `tokenizer.json` 放入 `data/bge/`，或以 `LOCAL_RAG_BGE_DIR` 指向該目錄。模型須接受 int64 的 BERT 輸入，第一個輸出為 512 維 token 隱藏狀態或已池化的句向量。後端採 CPU 推論、CLS 池化與 L2 正規化。
-
-若只有原始模型，可在可連線至 Hugging Face 的機器以 Optimum 匯出，再將檔案複製到本機。以下是參考指令，需額外下載匯出工具與權重。
-
-```bash
-uvx --python 3.11 --from 'optimum[onnxruntime]' optimum-cli export onnx --model BAAI/bge-small-zh-v1.5 --task feature-extraction data/bge
-```
-
-後端只在啟動時載入本機模型，不會自動下載。若模型缺失或無法載入，仍可瀏覽文件清單及使用獨立問答。更換模型或 tokenizer 後，需要重新上傳文件以建立相容的索引。
+- 已能載入的模型會略過下載。下載中斷可重跑原指令，暫存目錄以 `.partial` 結尾。
+- 既有非空目錄若無法載入，程式會回報失敗並保留檔案。先備份並移走該目錄，再重新執行。
+- 若無法連線，可在能連線的電腦執行相同指令，再複製完整模型目錄。Qwen3 需要 config.json、tokenizer.json、onnx/model_q4.onnx 及其外部權重檔。BGE 需要 model.onnx 和 tokenizer.json。後端啟動時只讀本機檔案。
+- 下載後重新啟動後端，使用 `Invoke-RestMethod http://127.0.0.1:8000/api/v1/health` 檢查 model 與 embedding 元件均為 ok。
 
 ## 啟動服務
 
@@ -85,7 +83,7 @@ uv run --frozen streamlit run frontend/app.py
 
 ```bash
 uv run --frozen pytest -q tests/test_unit.py
-uv run --frozen pytest -q tests/test_integration.py tests/test_documents.py tests/test_llm.py
+uv run --frozen pytest -q tests/test_integration.py tests/test_documents.py tests/test_llm.py tests/test_download.py
 ```
 
 文件測試使用真實 SQLite、ChromaDB、測試向量及小型 ONNX 測試模型，未評估 BGE 語意品質。整合測試啟動暫時的 HTTP 服務，使用本機 ONNX 測試模型、可控制的串流及 Streamlit AppTest，無須下載權重。在「模型測試」驗收時，先詢問「請用繁體中文解釋向量檢索」，確認逐步顯示回答，再送出較長問題並按「停止生成」。重新提問確認模型可用。清除對話可移除當前工作階段的內容。
